@@ -120,8 +120,68 @@ def from_map_search(resultRaw):
     return datas
         
 
+# data.node.spaceType -> the roomType wording eventDataLogging used. ENTIRE_HOME and PRIVATE_ROOM
+# were seen on live pages; the other two are Airbnb's remaining room types. Unknown values pass through.
+_SPACE_TYPE_TO_ROOM_TYPE = {
+    "ENTIRE_HOME": "Entire home/apt",
+    "PRIVATE_ROOM": "Private room",
+    "SHARED_ROOM": "Shared room",
+    "HOTEL_ROOM": "Hotel room",
+}
+
+
+def _fill_from_node(node, data):
+    """Fill the fields eventDataLogging used to carry from data.node.
+
+    Older room pages sent sections.metadata.loggingContext.eventDataLogging; current ones carry
+    the same facts under data.node. home_tier has no counterpart there and stays blank.
+    """
+    data["coordinates"] = {
+        "latitude":  utils.get_nested_value(node,"location.coordinate.latitude",0),
+        "longitude": utils.get_nested_value(node,"location.coordinate.longitude",0),
+    }
+    space_type = node.get("spaceType","") or ""
+    data["room_type"] = _SPACE_TYPE_TO_ROOM_TYPE.get(space_type, space_type)
+    data["is_super_host"] = utils.get_nested_value(node,"pdpPresentation.hostInfo.passportData.isSuperhost","")
+    data["person_capacity"] = node.get("personCapacity",0) or 0
+
+    stats = node.get("listingRatingStats",{}) or {}
+    for category in stats.get("categoryRatingStats",[]) or []:
+        if not isinstance(category, dict):
+            continue
+        raw_key = str(category.get("categoryTypeA") or "").lower()
+        key = "checking" if raw_key == "checkin" else raw_key
+        if key in data["rating"]:
+            data["rating"][key] = utils.get_nested_value(category,"value.ratingAverage",0)
+    data["rating"]["guest_satisfaction"] = utils.get_nested_value(stats,"overallRatingStats.ratingAverage",0)
+    try:
+        data["rating"]["review_count"] = int(utils.get_nested_value(stats,"overallRatingStats.ratingCount",0))
+    except (TypeError, ValueError):
+        data["rating"]["review_count"] = 0
+
+
+def _images_from_media_tour(node):
+    # Titles follow the old PhotoTourModalSection accessibilityLabel format ("Living room image 1").
+    images = []
+    for stop in utils.get_nested_value(node,"pdpPresentation.mediaTour.stops",[]) or []:
+        if not isinstance(stop, dict):
+            continue
+        room_name = (stop.get("name","") or "").strip()
+        image_number = 0
+        for item in stop.get("items",[]) or []:
+            if not isinstance(item, dict):
+                continue
+            uri = utils.get_nested_value(item,"image.uri","")
+            if not uri:
+                continue
+            image_number += 1
+            title = f"{room_name} image {image_number}" if room_name else f"Image {image_number}"
+            images.append({"title": title, "url": uri})
+    return images
+
+
 def from_details(meta):
-    ev = meta["data"]["presentation"]["stayProductDetailPage"]["sections"]["metadata"]["loggingContext"]["eventDataLogging"]
+    ev = utils.get_nested_value(meta,"data.presentation.stayProductDetailPage.sections.metadata.loggingContext.eventDataLogging",{}) or {}
     data = {
         "coordinates": {
                 "latitude":         utils.get_nested_value(ev,"listingLat",0),
@@ -283,6 +343,11 @@ def from_details(meta):
                         description_parts.append(f"{header}: {html_text}" if header else html_text)
         if description_parts:
             data["description"] = "\n\n".join(description_parts)
+    node = utils.get_nested_value(meta,"data.node",{}) or {}
+    if not ev:
+        _fill_from_node(node, data)
+    if not any(image["url"] for image in data["images"]):
+        data["images"] = _images_from_media_tour(node)
     return data
 
 def decode_listing_id(base64_id: str) -> int:
