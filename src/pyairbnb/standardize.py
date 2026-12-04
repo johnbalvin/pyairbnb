@@ -180,6 +180,182 @@ def _images_from_media_tour(node):
     return images
 
 
+def _localized_value(value, default=""):
+    """Extract localized text from the common Airbnb text wrappers."""
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, dict):
+        return default
+
+    for key in (
+        "localizedStringWithTranslationPreference",
+        "localizedString",
+        "localizedContent",
+        "text",
+        "htmlText",
+    ):
+        candidate = value.get(key)
+        if isinstance(candidate, str) and candidate:
+            return candidate
+
+    for key in ("content", "ugcContent", "description"):
+        candidate = value.get(key)
+        if isinstance(candidate, (dict, str)):
+            localized = _localized_value(candidate, "")
+            if localized:
+                return localized
+    return default
+
+
+def _decode_user_id(value):
+    if not value:
+        return ""
+    if not isinstance(value, str):
+        return str(value)
+    try:
+        decoded = base64.b64decode(value).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return value
+    if ":" in decoded:
+        return decoded.rsplit(":", 1)[1]
+    return decoded or value
+
+
+def _format_time_as_host(value):
+    if not isinstance(value, dict):
+        return ""
+    years = value.get("years", 0) or 0
+    months = value.get("months", 0) or 0
+    parts = []
+    if years:
+        parts.append(f"{years} year{'s' if years != 1 else ''}")
+    if months:
+        parts.append(f"{months} month{'s' if months != 1 else ''}")
+    return " and ".join(parts) + " hosting" if parts else ""
+
+
+def _fill_remaining_from_node(node, data):
+    """Fill legacy fields that current room pages moved under data.node."""
+    if not isinstance(node, dict):
+        return
+    pdp = node.get("pdpPresentation", {}) or {}
+
+    if not data.get("title", ""):
+        data["title"] = (
+            _localized_value((pdp.get("title", {}) or {}).get("content", ""))
+            or _localized_value((node.get("description", {}) or {}).get("name", ""))
+        )
+
+    host_info = pdp.get("hostInfo", {}) or {}
+    passport = host_info.get("passportData", {}) or {}
+    host = data.setdefault("host", {"id": "", "name": "", "joined_on": "", "description": ""})
+    if not host.get("id"):
+        host["id"] = _decode_user_id(passport.get("userId", ""))
+    if not host.get("name"):
+        host["name"] = passport.get("name", "") or ""
+    if not host.get("joined_on"):
+        host["joined_on"] = _format_time_as_host(passport.get("timeAsHost", {}))
+    if not host.get("description"):
+        host["description"] = _localized_value(host_info.get("about", ""))
+
+    if not data.get("co_hosts"):
+        co_hosts = []
+        for cohost in node.get("cohosts", []) or []:
+            if not isinstance(cohost, dict):
+                continue
+            co_hosts.append(
+                {
+                    "id": _decode_user_id(cohost.get("id", "")),
+                    "name": cohost.get("displayFirstName", "") or "",
+                }
+            )
+        data["co_hosts"] = co_hosts
+
+    house_rules = data.setdefault("house_rules", {"aditional": "", "general": []})
+    if not house_rules.get("general"):
+        groups = []
+        additional_rules = []
+        for group in utils.get_nested_value(pdp, "rules.groupItems", []) or []:
+            if not isinstance(group, dict):
+                continue
+            values = []
+            for item in group.get("items", []) or []:
+                if not isinstance(item, dict):
+                    continue
+                values.append(
+                    {"title": item.get("title", "") or "", "icon": item.get("icon", "") or ""}
+                )
+                item_type = str(item.get("type", "") or "")
+                description = _localized_value(item.get("description", ""))
+                if (
+                    "ADDITIONAL" in item_type
+                    or "REQUESTS" in item_type
+                ) and description:
+                    title = item.get("title", "") or "Additional rules"
+                    additional_rules.append(f"{title}: {description}")
+            groups.append(
+                {"title": group.get("title", "") or "", "values": values}
+            )
+        if groups:
+            house_rules["general"] = groups
+        if additional_rules and not house_rules.get("aditional"):
+            house_rules["aditional"] = "\n\n".join(additional_rules)
+
+    if not data.get("highlights"):
+        highlights = []
+        for highlight in pdp.get("highlights", []) or []:
+            if not isinstance(highlight, dict):
+                continue
+            title = _localized_value(highlight.get("headline", ""))
+            subtitle = _localized_value(highlight.get("body", ""))
+            icon = _localized_value(
+                utils.get_nested_value(highlight, "icon.imageContent", "")
+            )
+            if title or subtitle:
+                highlights.append(
+                    {"title": title, "subtitle": subtitle, "icon": icon}
+                )
+        data["highlights"] = highlights
+
+    if not data.get("location_descriptions"):
+        location = pdp.get("location", {}) or {}
+        location_details = (
+            location.get("seeAllLocationDetails")
+            or location.get("previewLocationDetails")
+            or []
+        )
+        descriptions = []
+        for detail in location_details:
+            if not isinstance(detail, dict):
+                continue
+            descriptions.append(
+                {
+                    "title": detail.get("title", "") or "",
+                    "content": _localized_value(detail.get("content", "")),
+                }
+            )
+        data["location_descriptions"] = descriptions
+
+    sub_description = data.setdefault("sub_description", {"title": "", "items": []})
+    if not sub_description.get("title") or not sub_description.get("items"):
+        overview = pdp.get("overview", {}) or {}
+        if not sub_description.get("title"):
+            sub_description["title"] = _localized_value(overview.get("title", ""))
+        if not sub_description.get("items"):
+            sub_description["items"] = [
+                localized
+                for item in overview.get("items", []) or []
+                if (localized := _localized_value(item))
+            ]
+
+    if not data.get("is_guest_favorite"):
+        data["is_guest_favorite"] = bool(
+            utils.get_nested_value(
+                node, "contextualizedGuestFavorites.isGuestFavorite", False
+            )
+        )
+
+
 def from_details(meta):
     ev = utils.get_nested_value(meta,"data.presentation.stayProductDetailPage.sections.metadata.loggingContext.eventDataLogging",{}) or {}
     data = {
@@ -348,6 +524,7 @@ def from_details(meta):
         _fill_from_node(node, data)
     if not any(image["url"] for image in data["images"]):
         data["images"] = _images_from_media_tour(node)
+    _fill_remaining_from_node(node, data)
     return data
 
 def decode_listing_id(base64_id: str) -> int:
