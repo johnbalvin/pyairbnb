@@ -1,7 +1,15 @@
+import base64
+import json
 import unittest
 from unittest.mock import patch
 
 import pyairbnb
+
+
+def cursor(items_offset, sg):
+    """A StaysSearch cursor as Airbnb sends it since Dec 2026: offsets plus an "sg" list that changes per answer."""
+    position = {"section_offset": 0, "items_offset": items_offset, "version": 1, "sg": sg}
+    return base64.b64encode(json.dumps(position).encode()).decode()
 
 
 def page(results, **pagination):
@@ -47,6 +55,20 @@ class SearchPaginationTests(unittest.TestCase):
         for results, cursors in self.run_both(pages):
             self.assertEqual(results, [1, 2])
             self.assertEqual(cursors, ["", "b"])
+
+    def test_renamed_cursors_do_not_loop(self, *_):
+        # Every answer lists the same three pages under new cursors; a page is known by its offset.
+        pages = [page([n], pageCursors=[cursor(o, list(range(n))) for o in (0, 40, 80)]) for n in range(1, 4)]
+        for results, cursors in self.run_both(pages):
+            self.assertEqual(results, [1, 2, 3])
+            self.assertEqual(cursors, ["", cursor(40, [0]), cursor(80, [0, 1])])
+
+    def test_stops_at_the_page_limit(self, *_):
+        # A cursor change nobody foresaw must not turn into an endless search.
+        pages = [page([n], nextPageCursor=f"next-{n}") for n in range(1, 20)]
+        for results, cursors in self.run_both(pages):
+            self.assertEqual(results, list(range(1, 8)))
+            self.assertEqual(len(cursors), 7)
 
     def test_empty_page_stops(self, *_):
         for results, cursors in self.run_both([page([], pageCursors=["a", "b"])]):

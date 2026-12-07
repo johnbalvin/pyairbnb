@@ -15,6 +15,8 @@ from pyairbnb.models import CalendarMonth
 from pyairbnb.parsers.calendar import parse_calendar
 import pyairbnb.host_details as host_details
 from pyairbnb.utils import DEFAULT_TIMEOUT, Timeout
+import base64
+import json
 from collections import deque
 from datetime import datetime
 from typing import Any
@@ -348,6 +350,23 @@ def get_details(room_url: str = None, room_id: int = None, domain: str = "www.ai
     
     return data
 
+def _page_key(cursor: str) -> str:
+    """
+    Which page a cursor points at: its offsets, not its text.
+
+    A cursor is base64 JSON such as {"section_offset":0,"items_offset":40,...}.
+    Since December 2026 Airbnb also puts an "sg" list in it that changes with
+    every answer, so the same page comes back under a different cursor each
+    time. Compared as text, pages already fetched look new and the search
+    loops over them. A cursor that does not decode is its own key.
+    """
+    try:
+        position = json.loads(base64.b64decode(cursor + "=" * (-len(cursor) % 4)))
+        return f"{position['section_offset']}:{position['items_offset']}"
+    except Exception:
+        return cursor
+
+
 def _next_search_cursor(pagination_info: dict, cursor: str, fetched: set) -> str:
     """
     The cursor of the next search page, or "" when there is none.
@@ -356,17 +375,22 @@ def _next_search_cursor(pagination_info: dict, cursor: str, fetched: set) -> str
     StaysSearch lists every page up front in `pageCursors` instead and leaves
     `nextPageCursor` out, so following only the latter stops after page 1
     (40 results) without an error. Both shapes are followed here; `fetched`
-    remembers what was requested so a cursor is never asked for twice.
+    remembers which pages were requested (by `_page_key`) so a page is never
+    asked for twice, and no more than `_SEARCH_PAGE_LIMIT` pages are fetched.
     """
-    fetched.add(cursor)
+    fetched.add(_page_key(cursor))
     page_cursors = pagination_info.get("pageCursors") or []
     if cursor == "" and page_cursors:
         # The first request has no cursor; page_cursors[0] is that same page.
-        fetched.add(page_cursors[0])
+        # Keep one key per page, so len(fetched) is the number of pages fetched.
+        fetched.discard("")
+        fetched.add(_page_key(page_cursors[0]))
+    if len(fetched) >= _SEARCH_PAGE_LIMIT:
+        return ""
     next_cursor = pagination_info.get("nextPageCursor") or next(
-        (c for c in page_cursors if c not in fetched), ""
+        (c for c in page_cursors if _page_key(c) not in fetched), ""
     )
-    return "" if next_cursor in fetched else next_cursor
+    return "" if _page_key(next_cursor) in fetched else next_cursor
 
 
 def _extend_unique_search_results(
