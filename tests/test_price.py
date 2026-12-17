@@ -277,6 +277,90 @@ class PriceRequestTests(unittest.TestCase):
         self.assertTrue(all(r["main"]["price"] == "$100" for r in results))
         fetch_hash.assert_called_once()
 
+    def test_concurrent_failed_hash_refresh_attempts_once(self):
+        old_hash = "0" * 64
+        barrier = threading.Barrier(4)
+        errors = []
+
+        def fake_post(url, **kwargs):
+            barrier.wait(timeout=5)
+            return mock_response({"errors": [{"message": "bad hash"}]})
+
+        def make_session():
+            session = MagicMock()
+            session.__enter__.return_value = session
+            session.__exit__.return_value = False
+            session.post.side_effect = fake_post
+            return session
+
+        def call():
+            try:
+                price.get(
+                    room_id="123",
+                    check_in=self.check_in,
+                    check_out=self.check_out,
+                    api_key="key",
+                    timeout=10,
+                )
+            except Exception as error:
+                errors.append(error)
+
+        with (
+            patch.object(price, "PERSISTED_QUERY_HASH", old_hash),
+            patch(
+                "pyairbnb.price.fetch_pdp_sections_hash",
+                side_effect=RuntimeError("bundle unavailable"),
+            ) as fetch_hash,
+            patch("pyairbnb.price.requests.Session", side_effect=make_session),
+        ):
+            threads = [threading.Thread(target=call) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5)
+
+        self.assertEqual(len(errors), 4)
+        self.assertTrue(all("bad hash" in str(error) for error in errors))
+        fetch_hash.assert_called_once()
+
+    def test_later_request_retries_refresh_after_failure(self):
+        old_hash = "0" * 64
+        new_hash = "c" * 64
+        session = mock_session()
+
+        def fake_post(url, **kwargs):
+            if old_hash in url:
+                return mock_response({"errors": [{"message": "bad hash"}]})
+            return mock_response(price_response())
+
+        session.post.side_effect = fake_post
+        with (
+            patch.object(price, "PERSISTED_QUERY_HASH", old_hash),
+            patch(
+                "pyairbnb.price.fetch_pdp_sections_hash",
+                side_effect=[RuntimeError("temporary outage"), new_hash],
+            ) as fetch_hash,
+            patch("pyairbnb.price.requests.Session", return_value=session),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "bad hash"):
+                price.get(
+                    room_id="123",
+                    check_in=self.check_in,
+                    check_out=self.check_out,
+                    api_key="key",
+                    timeout=10,
+                )
+            result = price.get(
+                room_id="123",
+                check_in=self.check_in,
+                check_out=self.check_out,
+                api_key="key",
+                timeout=10,
+            )
+
+        self.assertEqual(result["main"]["price"], "$100")
+        self.assertEqual(fetch_hash.call_count, 2)
+
     def test_unchanged_hash_skips_duplicate_retry(self):
         same_hash = "0" * 64
         session = mock_session(

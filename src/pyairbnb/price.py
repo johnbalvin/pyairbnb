@@ -25,6 +25,9 @@ BASE_URL = "https://www.airbnb.com/api/v3/StaysPdpSections"
 DEFAULT_PERSISTED_QUERY_HASH = "39ee22737659e513d00b04fb1d139459b95f08a8e5731e753884049bdc380123"
 PERSISTED_QUERY_HASH = DEFAULT_PERSISTED_QUERY_HASH
 _HASH_REFRESH_LOCK = threading.Lock()
+_HASH_STATE_LOCK = threading.Lock()
+_HASH_REFRESH_GENERATION = 0
+_HASH_REFRESH_ERROR: Exception | None = None
 
 _CLIENT_VERSION = "1c7fabdcdf93caaf2354e7e22f2e367207f81450"
 
@@ -256,8 +259,11 @@ def get(
     timeout: Timeout = DEFAULT_TIMEOUT,
 ) -> dict:
     global PERSISTED_QUERY_HASH
+    global _HASH_REFRESH_ERROR, _HASH_REFRESH_GENERATION
 
-    current_hash = PERSISTED_QUERY_HASH
+    with _HASH_STATE_LOCK:
+        current_hash = PERSISTED_QUERY_HASH
+        refresh_generation = _HASH_REFRESH_GENERATION
     body = _build_request_body(
         room_id=room_id,
         check_in=check_in,
@@ -274,14 +280,31 @@ def get(
     for attempt in range(2):
         if attempt == 1:
             with _HASH_REFRESH_LOCK:
-                if PERSISTED_QUERY_HASH == current_hash:
+                with _HASH_STATE_LOCK:
+                    owns_refresh = _HASH_REFRESH_GENERATION == refresh_generation
+                if owns_refresh:
                     try:
-                        PERSISTED_QUERY_HASH = fetch_pdp_sections_hash(proxy_url=proxy_url, timeout=timeout)
+                        refreshed_hash = fetch_pdp_sections_hash(
+                            proxy_url=proxy_url, timeout=timeout
+                        )
                     except Exception as refresh_error:
+                        with _HASH_STATE_LOCK:
+                            _HASH_REFRESH_ERROR = refresh_error
+                            _HASH_REFRESH_GENERATION += 1
                         raise last_error or RuntimeError(
                             "StaysPdpSections hash refresh failed"
                         ) from refresh_error
-                refreshed_hash = PERSISTED_QUERY_HASH
+                    with _HASH_STATE_LOCK:
+                        PERSISTED_QUERY_HASH = refreshed_hash
+                        _HASH_REFRESH_ERROR = None
+                        _HASH_REFRESH_GENERATION += 1
+                with _HASH_STATE_LOCK:
+                    refreshed_hash = PERSISTED_QUERY_HASH
+                    refresh_error = _HASH_REFRESH_ERROR
+            if refresh_error is not None:
+                raise last_error or RuntimeError(
+                    "StaysPdpSections hash refresh failed"
+                ) from refresh_error
             if refreshed_hash == current_hash:
                 raise last_error or RuntimeError("StaysPdpSections failed")
             current_hash = refreshed_hash
