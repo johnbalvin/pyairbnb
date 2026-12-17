@@ -1,3 +1,4 @@
+import threading
 import unittest
 from datetime import date
 from unittest.mock import MagicMock, patch
@@ -88,6 +89,7 @@ class PriceRequestTests(unittest.TestCase):
         self.assertEqual(variables["guestCounts"], {"numberOfAdults": 2})
         self.assertEqual(variables["p3ImpressionId"], "p3-test")
         self.assertTrue(variables["includeGpBookItFragment"])
+        self.assertTrue(variables["includeGpMetadataFragment"])
         self.assertNotIn("displayExtensions", variables["pdpSectionsRequest"])
         self.assertNotIn("dateRange", variables["pdpSectionsRequest"])
 
@@ -223,6 +225,82 @@ class PriceRequestTests(unittest.TestCase):
 
         self.assertEqual(session.post.call_count, 1)
         fetch_hash.assert_not_called()
+
+    def test_concurrent_stale_hash_refreshes_once(self):
+        old_hash = "0" * 64
+        new_hash = "c" * 64
+        barrier = threading.Barrier(4)
+        results = []
+
+        def fake_post(url, **kwargs):
+            if old_hash in url:
+                barrier.wait(timeout=5)
+                return mock_response({"errors": [{"message": "bad hash"}]})
+            return mock_response(price_response())
+
+        def make_session():
+            session = MagicMock()
+            session.__enter__.return_value = session
+            session.__exit__.return_value = False
+            session.post.side_effect = fake_post
+            return session
+
+        with (
+            patch.object(price, "PERSISTED_QUERY_HASH", old_hash),
+            patch(
+                "pyairbnb.price.fetch_pdp_sections_hash", return_value=new_hash
+            ) as fetch_hash,
+            patch("pyairbnb.price.requests.Session", side_effect=make_session),
+        ):
+            threads = [
+                threading.Thread(
+                    target=lambda: results.append(
+                        price.get(
+                            room_id="123",
+                            check_in=self.check_in,
+                            check_out=self.check_out,
+                            api_key="key",
+                            timeout=10,
+                        )
+                    )
+                )
+                for _ in range(4)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5)
+
+            self.assertEqual(price.PERSISTED_QUERY_HASH, new_hash)
+
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all(r["main"]["price"] == "$100" for r in results))
+        fetch_hash.assert_called_once()
+
+    def test_unchanged_hash_skips_duplicate_retry(self):
+        same_hash = "0" * 64
+        session = mock_session(
+            mock_response({"errors": [{"message": "Sorry, something went wrong."}]})
+        )
+
+        with (
+            patch.object(price, "PERSISTED_QUERY_HASH", same_hash),
+            patch(
+                "pyairbnb.price.fetch_pdp_sections_hash", return_value=same_hash
+            ) as fetch_hash,
+            patch("pyairbnb.price.requests.Session", return_value=session),
+            self.assertRaisesRegex(RuntimeError, "Sorry, something went wrong."),
+        ):
+            price.get(
+                room_id="123",
+                check_in=self.check_in,
+                check_out=self.check_out,
+                api_key="key",
+                timeout=10,
+            )
+
+        self.assertEqual(session.post.call_count, 1)
+        fetch_hash.assert_called_once()
 
 
 if __name__ == "__main__":

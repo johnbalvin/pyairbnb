@@ -1,6 +1,7 @@
 import random
 import re
 import string
+import threading
 import time
 import uuid
 from datetime import date
@@ -21,8 +22,9 @@ class _PriceResponseError(RuntimeError):
 
 
 BASE_URL = "https://www.airbnb.com/api/v3/StaysPdpSections"
-DEFAULT_PERSISTED_QUERY_HASH = "14623240152ebb78334527fc8c97b63c0c37729df8d1e7abeec6a0aa57dbf4f9"
+DEFAULT_PERSISTED_QUERY_HASH = "39ee22737659e513d00b04fb1d139459b95f08a8e5731e753884049bdc380123"
 PERSISTED_QUERY_HASH = DEFAULT_PERSISTED_QUERY_HASH
+_HASH_REFRESH_LOCK = threading.Lock()
 
 _CLIENT_VERSION = "1c7fabdcdf93caaf2354e7e22f2e367207f81450"
 
@@ -174,6 +176,7 @@ def _build_query_variables(
         "numberOfPets": None,
         "includePdpMigrationBookItNavFragment": True,
         "includeGpBookItFragment": True,
+        "includeGpMetadataFragment": True,
         "includePdpMigrationBookItFloatingFooterFragment": True,
         "includePdpMigrationBookItSidebarFragment": True,
         "includePdpMigrationBookItCalendarSheetFragment": True,
@@ -254,6 +257,7 @@ def get(
 ) -> dict:
     global PERSISTED_QUERY_HASH
 
+    current_hash = PERSISTED_QUERY_HASH
     body = _build_request_body(
         room_id=room_id,
         check_in=check_in,
@@ -261,22 +265,28 @@ def get(
         adults=adults,
         impresion_id=impresion_id,
     )
-    url = f"{BASE_URL}/{PERSISTED_QUERY_HASH}?operationName=StaysPdpSections&locale={language}&currency={currency}"
+    body["extensions"]["persistedQuery"]["sha256Hash"] = current_hash
+    url = f"{BASE_URL}/{current_hash}?operationName=StaysPdpSections&locale={language}&currency={currency}"
     headers = _build_headers(api_key, proxy_url, timeout=timeout)
     proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
 
     last_error: Exception | None = None
     for attempt in range(2):
         if attempt == 1:
-            # Airbnb rotates the persisted-query hash; refresh it once and retry
-            try:
-                PERSISTED_QUERY_HASH = fetch_pdp_sections_hash(proxy_url=proxy_url, timeout=timeout)
-            except Exception as refresh_error:
-                raise last_error or RuntimeError(
-                    "StaysPdpSections hash refresh failed"
-                ) from refresh_error
-            body["extensions"]["persistedQuery"]["sha256Hash"] = PERSISTED_QUERY_HASH
-            url = f"{BASE_URL}/{PERSISTED_QUERY_HASH}?operationName=StaysPdpSections&locale={language}&currency={currency}"
+            with _HASH_REFRESH_LOCK:
+                if PERSISTED_QUERY_HASH == current_hash:
+                    try:
+                        PERSISTED_QUERY_HASH = fetch_pdp_sections_hash(proxy_url=proxy_url, timeout=timeout)
+                    except Exception as refresh_error:
+                        raise last_error or RuntimeError(
+                            "StaysPdpSections hash refresh failed"
+                        ) from refresh_error
+                refreshed_hash = PERSISTED_QUERY_HASH
+            if refreshed_hash == current_hash:
+                raise last_error or RuntimeError("StaysPdpSections failed")
+            current_hash = refreshed_hash
+            body["extensions"]["persistedQuery"]["sha256Hash"] = current_hash
+            url = f"{BASE_URL}/{current_hash}?operationName=StaysPdpSections&locale={language}&currency={currency}"
 
         try:
             with requests.Session() as session:
