@@ -5,6 +5,7 @@ import threading
 import time
 import uuid
 from datetime import date
+from urllib.parse import urlparse
 from curl_cffi import requests
 import pyairbnb.utils as utils
 import pyairbnb.api as api
@@ -32,7 +33,14 @@ _HASH_REFRESH_ERROR: Exception | None = None
 _CLIENT_VERSION = "1c7fabdcdf93caaf2354e7e22f2e367207f81450"
 
 
-def _build_headers(api_key: str | None, proxy_url: str | None, referer: str = "https://www.airbnb.com/", timeout: Timeout = DEFAULT_TIMEOUT) -> dict:
+def _default_referer() -> str:
+    parsed = urlparse(BASE_URL)
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}/"
+    return "https://www.airbnb.com/"
+
+
+def _build_headers(api_key: str | None, proxy_url: str | None, referer: str | None = None, timeout: Timeout = DEFAULT_TIMEOUT) -> dict:
     return {
         "Accept": "application/json",
         "Content-Type": "application/json",
@@ -47,7 +55,7 @@ def _build_headers(api_key: str | None, proxy_url: str | None, referer: str = "h
         "X-CSRF-Token": "",
         "X-Client-Request-Id": uuid.uuid4().hex[:25],
         "X-Airbnb-Client-Trace-Id": uuid.uuid4().hex + uuid.uuid4().hex[:17],
-        "Referer": referer,
+        "Referer": referer if referer is not None else _default_referer(),
     }
 
 
@@ -224,6 +232,7 @@ def _parse_price_response(data: dict) -> dict:
 
         discounted_price = utils.get_nested_value(_price_data, "primaryLine.discountedPrice")
         original_price = utils.get_nested_value(_price_data, "primaryLine.originalPrice")
+        plain_price = utils.get_nested_value(_price_data, "primaryLine.price")
         qualifier = utils.get_nested_value(_price_data, "primaryLine.qualifier", {})
         details = {
             item.get("description"): item.get("priceString")
@@ -233,7 +242,7 @@ def _parse_price_response(data: dict) -> dict:
         }
 
         finalData["main"] = {
-            "price": discounted_price or original_price,
+            "price": discounted_price or original_price or plain_price,
             "discountedPrice": discounted_price,
             "originalPrice": original_price,
             "qualifier": qualifier,

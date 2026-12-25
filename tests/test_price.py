@@ -386,6 +386,63 @@ class PriceRequestTests(unittest.TestCase):
         self.assertEqual(session.post.call_count, 1)
         fetch_hash.assert_called_once()
 
+    def test_parse_price_response_reads_undiscounted_primary_line_price(self):
+        payload = {
+            "data": {
+                "presentation": {
+                    "stayProductDetailPage": {
+                        "sections": {
+                            "sections": [
+                                {
+                                    "sectionId": "BOOK_IT_SIDEBAR",
+                                    "section": {
+                                        "structuredDisplayPrice": {
+                                            "primaryLine": {
+                                                "__typename": "QualifiedDisplayPriceLine",
+                                                "price": "$682\xa0CAD",
+                                                "qualifier": "for 4 nights",
+                                            },
+                                            "explanationData": {
+                                                "priceDetails": [
+                                                    {
+                                                        "items": [
+                                                            {
+                                                                "description": "4 nights x $170.36\xa0CAD",
+                                                                "priceString": "$681.44\xa0CAD",
+                                                            }
+                                                        ]
+                                                    }
+                                                ]
+                                            },
+                                        }
+                                    },
+                                }
+                            ],
+                            "metadata": {},
+                        }
+                    }
+                }
+            }
+        }
+
+        parsed = price._parse_price_response(payload)
+
+        self.assertEqual(parsed["main"]["price"], "$682\xa0CAD")
+        self.assertIsNone(parsed["main"]["discountedPrice"])
+        self.assertIsNone(parsed["main"]["originalPrice"])
+        self.assertEqual(parsed["main"]["qualifier"], "for 4 nights")
+
+    def test_build_headers_derives_referer_from_base_url(self):
+        with patch.object(
+            price, "BASE_URL", "https://www.airbnb.ca/api/v3/StaysPdpSections"
+        ):
+            headers = price._build_headers("key", None)
+
+        self.assertEqual(headers["Referer"], "https://www.airbnb.ca/")
+
+        explicit = price._build_headers("key", None, referer="https://custom.example/")
+        self.assertEqual(explicit["Referer"], "https://custom.example/")
+
 
 if __name__ == "__main__":
     unittest.main()
